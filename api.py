@@ -37,6 +37,17 @@ Environment variables (set in Railway):
     CANDIDATE_CHUNKS_PER_DOCUMENT
                         - Cap per document in the rerank candidate set (default: 4)
     EXPAND_NEIGHBORS    - "false" disables adjacent-chunk expansion (default: on)
+    EXPAND_DOMINANT_DOCUMENT
+                        - "false" disables full-document expansion when one short
+                          document clearly wins the rerank (default: on)
+    DOMINANT_DOCUMENT_MIN_SCORE
+                        - Minimum top score that counts as a clear win (default: 0.90)
+    DOMINANT_DOCUMENT_MAX_CHUNKS
+                        - Do not fully expand a document with more chunks than this
+                          (default: 12)
+    DOMINANT_DOCUMENT_MAX_CHARS
+                        - Do not fully expand a document whose chunks exceed this
+                          many characters (default: 12000)
     VECTOR_EXACT_SEARCH - "false" leaves ANN index scans on (default: exact scan)
     RETRIEVAL_EXCLUDE_TITLES
                         - Extra title substrings to drop, separated by "||"
@@ -133,6 +144,26 @@ def _env_flag(name: str, default: bool) -> bool:
     if raw is None:
         return default
     return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
 
 
 def _scheduler_enabled() -> bool:
@@ -443,6 +474,61 @@ def _expand_enabled(requested: Optional[bool]) -> bool:
     return _env_flag("EXPAND_NEIGHBORS", True)
 
 
+def _dominant_expand_enabled() -> bool:
+    return _env_flag("EXPAND_DOMINANT_DOCUMENT", True)
+
+
+def _maybe_expand_dominant_document(
+    hits: list[search.ChunkHit],
+    titles: list[str],
+    categories: list[str],
+) -> list[search.ChunkHit]:
+    """Load the winning short document in full when its top score is decisive."""
+    if not hits or not _dominant_expand_enabled():
+        return hits
+    winner = search.dominant_hit(hits)
+    min_score = _env_float(
+        "DOMINANT_DOCUMENT_MIN_SCORE", search.DEFAULT_DOMINANT_MIN_SCORE
+    )
+    if winner is None or winner.score is None or winner.score < min_score:
+        return hits
+    try:
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute(search.dominant_document_chunks_sql(), (winner.document_id,))
+            rows = cur.fetchall()
+    except Exception as exc:
+        log.warning(
+            "Dominant-document lookup failed (%s); returning the capped list",
+            exc,
+        )
+        return hits
+    loaded = [
+        hit
+        for hit in (search.hit_from_row(row) for row in rows)
+        if _keep_hit(hit, titles, categories)
+    ]
+    expanded = search.expand_dominant_document(
+        hits,
+        loaded,
+        min_score=min_score,
+        max_chunks=_env_int(
+            "DOMINANT_DOCUMENT_MAX_CHUNKS", search.DEFAULT_DOMINANT_MAX_CHUNKS
+        ),
+        max_chars=_env_int(
+            "DOMINANT_DOCUMENT_MAX_CHARS", search.DEFAULT_DOMINANT_MAX_CHARS
+        ),
+        max_total=MAX_FINAL_N,
+    )
+    if expanded is not hits:
+        log.info(
+            "Expanded dominant document %s to %s passage(s)",
+            winner.document_id,
+            sum(1 for hit in expanded if hit.document_id == winner.document_id),
+        )
+    return expanded
+
+
 def _apply_flag(payload: Optional[dict]) -> bool:
     """True only for an explicit apply. Anything else stays report-only."""
     if not isinstance(payload, dict) or "apply" not in payload:
@@ -504,7 +590,9 @@ def retrieve(req: RetrievalRequest):
        then rerank. The cap counts Drive copies of one title as one document.
     4. Backfill open slots with the next distinct passages. When expand_neighbors
        is on, splice in adjacent chunks of the top documents.
-    5. Return the top passages. The response fields are unchanged.
+    5. When one short document clearly wins, replace its capped chunks with that
+       document's full text in order. EXPAND_DOMINANT_DOCUMENT=false turns this off.
+    6. Return the passages. The response fields are unchanged.
     """
     final_n, candidates_n, pool_n, final_cap, candidate_cap = passage_limits(req.top_k)
     title_filters = search.title_exclusion_substrings(req.exclude_titles)
@@ -657,6 +745,9 @@ def retrieve(req: RetrievalRequest):
                     expand_doc_ids=doc_ids,
                     max_neighbors=budget,
                 )
+    final_hits = _maybe_expand_dominant_document(
+        final_hits, title_filters, category_filters
+    )
     passages = _passages_from_hits(final_hits)
     log.info(
         "Retrieved %s passage(s) for %r (vector=%s keyword=%s merged=%s unique=%s)",

@@ -18,9 +18,13 @@ from search import (
     rrf_merge,
     select_with_document_cap,
     splice_neighbors,
+    strip_repeated_overlap,
     title_exclusion_substrings,
     title_is_excluded,
     vector_search_sql,
+    expand_dominant_document,
+    document_fits_full_expansion,
+    passages_without_overlap,
 )
 
 
@@ -343,3 +347,90 @@ def test_exact_scan_settings_survive_an_unknown_guc():
     assert "SET LOCAL hnsw.ef_search = 1000" in text
     assert "ROLLBACK TO SAVEPOINT retrieval_guc" in text
     assert "SET LOCAL ivfflat.probes = 1000" in text
+
+
+def _scored(doc_id, index, text, score, title=None):
+    item = hit(doc_id, index, text, title=title)
+    item.score = score
+    return item
+
+
+def test_overlap_strip_removes_the_repeated_indexer_window():
+    text = (
+        "Phase 1 covers the ride along and the morning checklist. "
+        "Phase 2 is the trainer ride. Phase 3 is the check ride. "
+        "Phase 4 is the solo route. Phase 5 is graduation and sign-off."
+    )
+    parts = chunk_text(text, size=80, overlap=24)
+    assert len(parts) >= 3
+    rebuilt = [parts[0]]
+    for previous, current in zip(parts, parts[1:]):
+        stripped = strip_repeated_overlap(previous, current)
+        assert stripped != current
+        rebuilt.append(stripped)
+    joined = " ".join(rebuilt)
+    assert "Phase 1" in joined
+    assert "Phase 5" in joined
+    assert joined.count("Phase 2 is the trainer ride.") == 1
+
+
+def test_short_dominant_document_is_returned_in_full_without_overlap():
+    chunks = [
+        _scored("passport", 0, "Phase 1 ride along. Shared overlap sentence here.", 0.94),
+        _scored("passport", 1, "Shared overlap sentence here. Phase 2 trainer ride.", 0.70),
+        _scored("passport", 2, "Phase 3 check ride and Phase 4 solo.", 0.60),
+        _scored("passport", 3, "Phase 5 graduation.", 0.50),
+        _scored("passport", 4, "Sign-off page.", 0.40),
+    ]
+    ranked = [
+        chunks[0],
+        chunks[1],
+        _scored("graphic", 0, "Seven phase concept graphic.", 0.80),
+        _scored("memo", 0, "Unrelated memo.", 0.40),
+    ]
+    expanded = expand_dominant_document(ranked, chunks, min_score=0.90)
+    passport = [item for item in expanded if item.document_id == "passport"]
+    assert [item.chunk_index for item in passport] == [0, 1, 2, 3, 4]
+    assert passport[1].chunk_text == "Phase 2 trainer ride."
+    assert [item.document_id for item in expanded[5:]] == ["graphic", "memo"]
+    assert all(item.score == 0.94 for item in passport)
+
+
+def test_dominant_expansion_leaves_long_or_low_scoring_documents_capped():
+    short = [
+        _scored("note", 0, "Opening.", 0.95),
+        _scored("note", 1, "Middle.", 0.70),
+        _scored("note", 2, "Close.", 0.60),
+    ]
+    modest = [
+        _scored("note", 0, "Opening.", 0.72),
+        _scored("other", 0, "Other.", 0.70),
+    ]
+    assert expand_dominant_document(modest, short, min_score=0.90) == modest
+
+    long_doc = [
+        _scored("transcript", index, f"Paragraph {index} of a long webinar.", 0.5)
+        for index in range(13)
+    ]
+    long_doc[0].score = 0.96
+    capped = [long_doc[0], long_doc[1], _scored("note", 0, "A short note.", 0.4)]
+    assert not document_fits_full_expansion(long_doc)
+    assert expand_dominant_document(capped, long_doc, min_score=0.90) == capped
+
+
+def test_incomplete_chunk_load_does_not_drop_already_chosen_passages():
+    chosen = [
+        _scored("passport", 0, "Phase 1.", 0.94),
+        _scored("passport", 2, "Phase 3.", 0.80),
+    ]
+    loaded = [_scored("passport", 0, "Phase 1.", None)]
+    assert expand_dominant_document(chosen, loaded, min_score=0.90) == chosen
+    ordered = passages_without_overlap(
+        [
+            _scored("passport", 2, "Phase 3.", 0.1),
+            _scored("passport", 0, "Phase 1.", 0.1),
+            _scored("passport", 1, "Phase 2.", 0.1),
+        ],
+        0.94,
+    )
+    assert [item.chunk_text for item in ordered] == ["Phase 1.", "Phase 2.", "Phase 3."]
