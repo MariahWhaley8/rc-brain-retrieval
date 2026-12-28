@@ -41,6 +41,8 @@ When the caller omits `top_k`, the response has 8 passages (`RERANK_TOP_N`). A c
 
 `expand_neighbors` defaults to on. Set it to `false` on the request, or set `EXPAND_NEIGHBORS=false`, to turn it off. When it is on, one extra lookup loads the chunks immediately before and after the passages already chosen from the top documents, and splices them in beside the chunk they continue. That is what keeps a numbered list together after it has been split at a chunk boundary. The response stays at `top_k`; lower-ranked passages make room. Small requests (`top_k` under 4) are not expanded. The neighbor lookup does not call Voyage again.
 
+The cap of 2 plus a neighbor radius of 1 is why a short, high-scoring file can still arrive incomplete. A 5-chunk note keeps chunks 0–2; a 9-chunk training passport can stop at Phase 1. When the top rerank score is at least `0.90` (`DOMINANT_DOCUMENT_MIN_SCORE`) and that document has at most 12 chunks and 12,000 characters of chunk text, `/retrieve` loads every chunk of the winning document, returns them in `chunk_index` order, and strips the indexer overlap so the same sentences are not repeated. Passages from the other documents already in the list stay behind it. A long transcript stays under `MAX_CHUNKS_PER_DOCUMENT`. The JSON fields are unchanged; the list can be longer than `top_k` when the winning document has more chunks than the cap allowed. Set `EXPAND_DOMINANT_DOCUMENT=false` to turn this off without a code change. The dominant-document lookup does not call Voyage again.
+
 The vector leg is an exact nearest-neighbor scan. `SET LOCAL enable_indexscan = off` and `SET LOCAL enable_bitmapscan = off` run on that query so an IVFFlat or HNSW index created outside this repo cannot return fewer rows than it should. At about 9,000 chunks the sequential scan is the right trade. `ivfflat.probes` and `hnsw.ef_search` are also raised, which covers a planner that still chooses the index. Set `VECTOR_EXACT_SEARCH=false` to leave index scans enabled. The ANN index is not dropped.
 
 The keyword leg uses a `simple` tsvector on the title, topic, and passage (`knowledge_chunks.search_tsv`, weight A on the title and topic). Terms are OR'd, alphabetic words are prefix-matched so `RGU` hits `RGUs`, and codes, acronyms, and ids such as `02`, `RGU`, and `MGB-020` get an exact-token bonus. A keyword hit is still returned when the vector leg comes back empty. The two rankings are merged with reciprocal rank fusion before the reranker runs. The reranker sees `Title: <title>` followed by the passage. The JSON `chunk_text` does not include that prefix.
@@ -140,6 +142,10 @@ Optional variables, all with defaults:
 | `MAX_CHUNKS_PER_DOCUMENT` | `2` | Final cap per document. Drive copies of one title share it. `0` disables it |
 | `CANDIDATE_CHUNKS_PER_DOCUMENT` | `4` | Cap per document in the rerank set and in each search leg |
 | `EXPAND_NEIGHBORS` | on | Splice adjacent chunks of the top documents. `false` turns it off |
+| `EXPAND_DOMINANT_DOCUMENT` | on | When one short document clearly wins, return that document in full. `false` turns it off |
+| `DOMINANT_DOCUMENT_MIN_SCORE` | `0.90` | Minimum top rerank score that counts as a clear win |
+| `DOMINANT_DOCUMENT_MAX_CHUNKS` | `12` | Skip full expansion when the document has more chunks than this |
+| `DOMINANT_DOCUMENT_MAX_CHARS` | `12000` | Skip full expansion when the document's chunk text is longer than this |
 | `VECTOR_EXACT_SEARCH` | on | Exact vector scan. `false` leaves ANN index scans on |
 | `RETRIEVAL_EXCLUDE_TITLES` | empty | Extra title substrings to drop, separated by `\|\|` |
 | `RETRIEVAL_SCHEMA_ON_START` | on | Additive full-text migration at boot |
@@ -151,4 +157,4 @@ pip install -r requirements.txt -r requirements-dev.txt
 pytest
 ```
 
-The tests cover cursor pagination (no `skip`, every page, no wipe on a partial walk), Voyage batching and retries, incremental skips, deletion of documents removed in Base44, the Monday trigger, the API key on `/reindex`, the `/retrieve` response shape, hybrid fusion, the per-document cap, duplicate Drive copies (the same chunk filling 8 of 12 slots, then one slot plus distinct backfill), adjacent chunks for a split numbered list, the report-only duplicate-chunk endpoint, eval-key exclusion, and the title prefix on embeddings.
+The tests cover cursor pagination (no `skip`, every page, no wipe on a partial walk), Voyage batching and retries, incremental skips, deletion of documents removed in Base44, the Monday trigger, the API key on `/reindex`, the `/retrieve` response shape, hybrid fusion, the per-document cap, duplicate Drive copies (the same chunk filling 8 of 12 slots, then one slot plus distinct backfill), adjacent chunks for a split numbered list, full expansion of a short dominant document, the report-only duplicate-chunk endpoint, eval-key exclusion, and the title prefix on embeddings.

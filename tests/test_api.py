@@ -208,6 +208,30 @@ class RecordingDB:
 
             def fetchall(self):
                 sql = db.statements[-1]
+                params = db.params[-1]
+                if "dominant_document_chunks" in sql:
+                    explicit = db.rows_for("dominant")
+                    if explicit:
+                        return explicit
+                    doc_id = params[0] if params else None
+                    found = []
+                    seen = set()
+                    kinds = ["vector", "keyword"]
+                    if any("neighbor_chunks" in statement for statement in db.statements):
+                        kinds.append("neighbor")
+                    for kind in kinds:
+                        for row in db.rows_for(kind) or []:
+                            key = (row[0], row[9], row[8])
+                            if row[0] == doc_id and key not in seen:
+                                seen.add(key)
+                                found.append(row)
+                    found.sort(
+                        key=lambda row: (
+                            row[9] is None,
+                            row[9] if row[9] is not None else 0,
+                        )
+                    )
+                    return found
                 if "neighbor_chunks" in sql:
                     return db.rows_for("neighbor")
                 if "search_tsv" in sql:
@@ -344,15 +368,23 @@ def test_keyword_hits_survive_an_empty_vector_search(client, monkeypatch):
 
 
 def test_per_document_cap_keeps_other_sources(client, monkeypatch):
+    # Thirteen chunks is past the short-document expansion limit, so the cap
+    # still decides how many transcript passages share the list.
     rows = [
-        _row("transcript", "Staffing Part 1 of 9", "Part one.", chunk_index=0),
-        _row("transcript", "Staffing Part 2 of 9", "Part two.", chunk_index=1),
-        _row("transcript", "Staffing Part 3 of 9", "Part three.", chunk_index=2),
-        _row("transcript", "Staffing Part 4 of 9", "Part four.", chunk_index=3),
-        _row("transcript", "Staffing Part 5 of 9", "Part five.", chunk_index=4),
-        _row("official", "EMS Top 10 Questions", "Minimum of two trucks.", chunk_index=0),
-        _row("portal", "Waste lines of business", "Industrial, commercial, residential.", chunk_index=0),
+        _row(
+            "transcript",
+            f"Staffing Part {index + 1} of 13",
+            f"Transcript passage {index} about staffing.",
+            chunk_index=index,
+        )
+        for index in range(13)
     ]
+    rows.extend(
+        [
+            _row("official", "EMS Top 10 Questions", "Minimum of two trucks.", chunk_index=0),
+            _row("portal", "Waste lines of business", "Industrial, commercial, residential.", chunk_index=0),
+        ]
+    )
     RecordingDB(lambda kind: rows if kind == "vector" else []).install(monkeypatch)
     response = client.post(
         "/retrieve",
@@ -412,7 +444,10 @@ def test_single_document_corpus_still_fills_the_requested_count(client, monkeypa
         json={"question": "Hans revenue examples", "top_k": 4},
     )
     passages = response.json()["passages"]
-    assert len(passages) == 4
+    # A short document that is the whole corpus is returned in full, in order.
+    assert [item["chunk_text"] for item in passages] == [
+        f"Chunk {i} mentions Hans." for i in range(6)
+    ]
     assert {item["document_id"] for item in passages} == {"only"}
 
 
@@ -473,6 +508,7 @@ def test_retrieve_collapses_drive_copies_and_backfills_unique_passages(client, m
 
 
 def test_expand_neighbors_includes_the_rest_of_a_split_list(client, monkeypatch):
+    monkeypatch.setenv("EXPAND_DOMINANT_DOCUMENT", "false")
     middle = _row(
         "checklist",
         "Opening Checklist",
@@ -525,6 +561,187 @@ def test_expand_neighbors_includes_the_rest_of_a_split_list(client, monkeypatch)
     assert off_texts[0] == "4. Delta 5. Echo 6. Foxtrot"
     assert "1. Alpha 2. Bravo 3. Charlie" not in off_texts
     assert not any("neighbor_chunks" in sql for sql in db.statements)
+
+
+def _passport_rows():
+    phases = [
+        "Phase 1. Ride along and learn the route.",
+        "Phase 2. Drive with a trainer in the jump seat.",
+        "Phase 3. Run the route with a check ride.",
+        "Phase 4. Solo the route with a mentor on call.",
+        "Phase 5. Graduate the new hire training passport.",
+        "Appendix. Uniform, scanner, and truck checkout.",
+        "Sign-off. Trainer and supervisor signatures.",
+        "Notes. Weather delays do not skip a phase.",
+        "Contacts. Dispatch and the training lead.",
+    ]
+    rows = [
+        _row(
+            "passport",
+            "2025-05-06 P&D Masterclass GRADUAL TRAINING PASSPORT.pdf",
+            text,
+            chunk_index=index,
+        )
+        for index, text in enumerate(phases)
+    ]
+    rows.append(
+        _row(
+            "concept",
+            "Seven phase onboarding graphic",
+            "The concept graphic lists seven phases of onboarding.",
+            chunk_index=0,
+        )
+    )
+    for index in range(8):
+        rows.append(
+            _row(
+                f"memo-{index}",
+                f"Memo {index}",
+                f"Unrelated memo {index} about a different topic.",
+                chunk_index=0,
+            )
+        )
+    return rows, phases
+
+
+def test_dominant_short_document_returns_every_chunk_in_order(client, monkeypatch):
+    rows, phases = _passport_rows()
+
+    def rows_for(kind):
+        if kind == "vector":
+            return rows
+        return []
+
+    db = RecordingDB(rows_for).install(monkeypatch)
+    response = client.post(
+        "/retrieve",
+        headers=AUTH,
+        json={
+            "question": "How many phases are in Slicker Trucking's New Hire Training Passport?",
+            "top_k": 8,
+        },
+    )
+    assert response.status_code == 200
+    passages = response.json()["passages"]
+    passport = [item for item in passages if item["document_id"] == "passport"]
+    assert [item["chunk_text"] for item in passport] == phases
+    assert "Phase 5. Graduate the new hire training passport." in [
+        item["chunk_text"] for item in passages
+    ]
+    others = [item["document_id"] for item in passages if item["document_id"] != "passport"]
+    assert others
+    assert "concept" in others
+    assert set(passages[0]) == PASSAGE_KEYS
+    assert any("dominant_document_chunks" in sql for sql in db.statements)
+
+
+def test_dominant_document_expansion_can_be_turned_off(client, monkeypatch):
+    rows, phases = _passport_rows()
+
+    def rows_for(kind):
+        if kind == "vector":
+            return rows
+        return []
+
+    monkeypatch.setenv("EXPAND_DOMINANT_DOCUMENT", "false")
+    db = RecordingDB(rows_for).install(monkeypatch)
+    response = client.post(
+        "/retrieve",
+        headers=AUTH,
+        json={
+            "question": "How many phases are in Slicker Trucking's New Hire Training Passport?",
+            "top_k": 8,
+            "expand_neighbors": False,
+        },
+    )
+    passport = [
+        item["chunk_text"]
+        for item in response.json()["passages"]
+        if item["document_id"] == "passport"
+    ]
+    assert passport == phases[:2]
+    assert "Phase 5. Graduate the new hire training passport." not in passport
+    assert not any("dominant_document_chunks" in sql for sql in db.statements)
+
+
+def test_peak_planning_note_keeps_the_later_chunks(client, monkeypatch):
+    chunks = [
+        "Amy Byers said peak planning starts in early summer.",
+        "The team locks the volume forecast before July.",
+        "Staffing plans follow the forecast.",
+        "Scanner counts are confirmed next.",
+        "Early rental reservations are placed after the scanner count.",
+    ]
+    rows = [
+        _row(
+            "amy",
+            "Amy Byers Peak Planning Timeline Key Facts",
+            text,
+            chunk_index=index,
+        )
+        for index, text in enumerate(chunks)
+    ]
+    rows.extend(
+        _row(f"other-{index}", f"Other {index}", f"Other passage {index}.", chunk_index=0)
+        for index in range(8)
+    )
+
+    def rows_for(kind):
+        if kind == "vector":
+            return rows
+        return []
+
+    RecordingDB(rows_for).install(monkeypatch)
+    response = client.post(
+        "/retrieve",
+        headers=AUTH,
+        json={
+            "question": (
+                "According to Amy Byers on the Peak Season 2026 webinar, "
+                "when does her team typically start planning for peak?"
+            ),
+            "top_k": 8,
+        },
+    )
+    amy = [
+        item["chunk_text"]
+        for item in response.json()["passages"]
+        if item["document_id"] == "amy"
+    ]
+    assert amy == chunks
+    assert "Early rental reservations are placed after the scanner count." in amy
+
+
+def test_long_dominant_document_does_not_flood_the_list(client, monkeypatch):
+    rows = [
+        _row(
+            "webinar",
+            "Peak Season 2026 webinar transcript",
+            f"Webinar paragraph {index} about peak season staffing.",
+            chunk_index=index,
+        )
+        for index in range(20)
+    ]
+    rows.extend(
+        _row(f"note-{index}", f"Note {index}", f"Note passage {index}.", chunk_index=0)
+        for index in range(8)
+    )
+
+    def rows_for(kind):
+        if kind == "vector":
+            return rows
+        return []
+
+    RecordingDB(rows_for).install(monkeypatch)
+    response = client.post(
+        "/retrieve",
+        headers=AUTH,
+        json={"question": "peak season staffing", "top_k": 8, "expand_neighbors": False},
+    )
+    ids = [item["document_id"] for item in response.json()["passages"]]
+    assert ids.count("webinar") == 2
+    assert len(ids) == 8
+    assert any(doc_id.startswith("note-") for doc_id in ids)
 
 
 def test_duplicate_chunk_endpoint_is_report_only_until_apply(client, monkeypatch):

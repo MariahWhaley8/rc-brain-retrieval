@@ -10,6 +10,10 @@ When that leaves the list short, later distinct passages fill the open slots.
 The full-text configuration is `simple` (lowercase, no stemming) so scanner
 codes, acronyms, and names stay intact. Alphabetic terms are prefix-matched
 so "RGU" still hits "RGUs".
+
+When one short document clearly dominates the reranked list, its remaining
+chunks are loaded and returned in order with the indexer overlap removed.
+Long documents stay under the per-document cap so they cannot fill the list.
 """
 
 from __future__ import annotations
@@ -78,6 +82,17 @@ _SHINGLE_SIZE = 8
 
 DEFAULT_NEIGHBOR_DOCS = 2
 DEFAULT_NEIGHBOR_RADIUS = 1
+
+# Voyage rerank-2 scores for the two reported misses were about 0.94 and 0.95.
+DEFAULT_DOMINANT_MIN_SCORE = 0.90
+# A ~5,700-character passport is about 9 chunks at the default chunk size.
+# 12 chunks / 12,000 characters covers that file and the 5-chunk peak-planning
+# note, and stops a long transcript from replacing the rest of the list.
+DEFAULT_DOMINANT_MAX_CHUNKS = 12
+DEFAULT_DOMINANT_MAX_CHARS = 12_000
+# Indexer overlap is 150 characters; sentence-boundary cuts can shift it.
+_OVERLAP_MATCH_MIN = 24
+_OVERLAP_MATCH_MAX = 300
 
 _WS = re.compile(r"\s+")
 _NON_WORD = re.compile(r"[^a-z0-9\s]+")
@@ -809,6 +824,181 @@ def splice_neighbors(
         if not removed:
             return output[:limit]
     return output
+
+
+def dominant_hit(hits: list[ChunkHit]) -> ChunkHit | None:
+    """Highest-scoring passage. Neighbor copies inherit a slightly lower score."""
+    best: ChunkHit | None = None
+    for hit in hits:
+        if hit.score is None:
+            continue
+        if best is None or hit.score > best.score:
+            best = hit
+    return best
+
+
+def document_fits_full_expansion(
+    chunks: list[ChunkHit],
+    *,
+    max_chunks: int = DEFAULT_DOMINANT_MAX_CHUNKS,
+    max_chars: int = DEFAULT_DOMINANT_MAX_CHARS,
+) -> bool:
+    """True when returning every chunk stays inside the short-document limits."""
+    if not chunks:
+        return False
+    if max_chunks > 0 and len(chunks) > max_chunks:
+        return False
+    total = sum(len(chunk.chunk_text or "") for chunk in chunks)
+    if max_chars > 0 and total > max_chars:
+        return False
+    return True
+
+
+def leading_overlap_length(previous: str, current: str) -> int:
+    """Length of the prefix of `current` that repeats the suffix of `previous`."""
+    prev = (previous or "").rstrip()
+    curr = (current or "").lstrip()
+    limit = min(len(prev), len(curr), _OVERLAP_MATCH_MAX)
+    for size in range(limit, _OVERLAP_MATCH_MIN - 1, -1):
+        if prev.endswith(curr[:size]):
+            return size
+    return 0
+
+
+def strip_repeated_overlap(previous: str, current: str) -> str:
+    """Drop the indexer overlap so adjacent chunks do not repeat the same sentences."""
+    size = leading_overlap_length(previous, current)
+    if not size:
+        return current or ""
+    curr = current or ""
+    lead = len(curr) - len(curr.lstrip())
+    return curr[lead + size :].lstrip()
+
+
+def ordered_unique_chunks(chunks: list[ChunkHit]) -> list[ChunkHit]:
+    """One row per chunk_index, in document order. Unnumbered rows stay last."""
+    ordered = sorted(
+        chunks,
+        key=lambda hit: (
+            hit.chunk_index is None,
+            hit.chunk_index if hit.chunk_index is not None else 0,
+        ),
+    )
+    unique: list[ChunkHit] = []
+    seen: set[int] = set()
+    for hit in ordered:
+        if hit.chunk_index is None:
+            unique.append(hit)
+            continue
+        if hit.chunk_index in seen:
+            continue
+        seen.add(hit.chunk_index)
+        unique.append(hit)
+    return unique
+
+
+def selection_covered_by_chunks(
+    selected: list[ChunkHit],
+    loaded: list[ChunkHit],
+    document_id: str,
+) -> bool:
+    """False when the loaded rows are missing a chunk the ranker already chose."""
+    loaded_indexes = {
+        hit.chunk_index for hit in loaded if hit.chunk_index is not None
+    }
+    for hit in selected:
+        if hit.document_id != document_id or hit.chunk_index is None:
+            continue
+        if hit.chunk_index not in loaded_indexes:
+            return False
+    return True
+
+
+def passages_without_overlap(chunks: list[ChunkHit], score: float) -> list[ChunkHit]:
+    """Document order, overlap removed, every passage carrying the dominant score."""
+    output: list[ChunkHit] = []
+    previous_original = ""
+    for hit in ordered_unique_chunks(chunks):
+        original = hit.chunk_text or ""
+        text = (
+            strip_repeated_overlap(previous_original, original)
+            if previous_original
+            else original
+        )
+        previous_original = original
+        if not text.strip():
+            continue
+        output.append(
+            ChunkHit(
+                document_id=hit.document_id,
+                title=hit.title,
+                category=hit.category,
+                topic=hit.topic,
+                source=hit.source,
+                source_url=hit.source_url,
+                source_date=hit.source_date,
+                is_authoritative=hit.is_authoritative,
+                chunk_text=text,
+                chunk_index=hit.chunk_index,
+                score=score,
+            )
+        )
+    return output
+
+
+def expand_dominant_document(
+    hits: list[ChunkHit],
+    document_chunks: list[ChunkHit],
+    *,
+    min_score: float = DEFAULT_DOMINANT_MIN_SCORE,
+    max_chunks: int = DEFAULT_DOMINANT_MAX_CHUNKS,
+    max_chars: int = DEFAULT_DOMINANT_MAX_CHARS,
+    max_total: int = 100,
+) -> list[ChunkHit]:
+    """
+    When a short document clearly wins, return that document in full.
+
+    The per-document cap and neighbor radius otherwise stop after the opening
+    chunks. Other documents already in `hits` stay behind it so the list remains
+    mixed. A long document, a modest score, or an incomplete chunk load leaves
+    `hits` unchanged.
+    """
+    winner = dominant_hit(hits)
+    if winner is None or winner.score is None or winner.score < min_score:
+        return hits
+    loaded = [
+        hit for hit in document_chunks if hit.document_id == winner.document_id
+    ]
+    if not loaded:
+        return hits
+    if not selection_covered_by_chunks(hits, loaded, winner.document_id):
+        return hits
+    if not document_fits_full_expansion(
+        loaded, max_chunks=max_chunks, max_chars=max_chars
+    ):
+        return hits
+    expanded = passages_without_overlap(loaded, float(winner.score))
+    if not expanded:
+        return hits
+    others = [hit for hit in hits if hit.document_id != winner.document_id]
+    combined = expanded + others
+    if max_total > 0 and len(combined) > max_total:
+        if len(expanded) >= max_total:
+            return expanded[:max_total]
+        return expanded + others[: max_total - len(expanded)]
+    return combined
+
+
+def dominant_document_chunks_sql() -> str:
+    return f"""
+        /* dominant_document_chunks */
+        SELECT
+            {HIT_COLUMNS},
+            NULL::float8 AS score
+        FROM knowledge_chunks
+        WHERE document_id = %s
+        ORDER BY chunk_index NULLS LAST
+    """
 
 
 # Exact duplicate rows: same document, same chunk slot, same text.
